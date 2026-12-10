@@ -7,7 +7,7 @@ const mock = require('./mock-notion.js');
 const root = path.join(__dirname, '..');
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
 const kv = {};
-const env = { APP_PASSCODE: 'test', NOTION_TOKEN: 'mock', LOG_DB_ID: 'LOG', TASKS_DB_ID: 'TASKS',
+const env = { APP_PASSCODE: 'test', NOTION_TOKEN: 'mock', LOG_DB_ID: 'LOG', TASKS_DB_ID: 'TASKS', LESSON_PAGE_ID: 'LESSON', BRIEF_PAGE_ID: 'BRIEF',
   REM: { get: async (k) => (kv[k] ? JSON.parse(kv[k]) : null), put: async (k, v) => { kv[k] = v; } } };
 
 let worker;
@@ -20,7 +20,7 @@ const send = (res, status, data, type = 'application/json') => { res.writeHead(s
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   let p = decodeURIComponent(url.pathname);
-  if (p.endsWith('/api/sync') || p.endsWith('/api/push')) {
+  if (p.endsWith('/api/sync') || p.endsWith('/api/push') || p.endsWith('/api/extras')) {
     worker = worker || (await import('../worker/index.js')).default;
     const r = await worker.fetch(new Request('http://x' + p, { method: req.method, headers: req.headers, body: req.method === 'POST' ? await body(req) : undefined }), env);
     return send(res, r.status, await r.text());

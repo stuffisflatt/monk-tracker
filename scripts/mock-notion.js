@@ -21,7 +21,7 @@ function pageOut(id) {
     else base[prop.type] = v === undefined ? (prop.type === 'checkbox' ? false : null) : v;
     properties[n] = base;
   }
-  return { id, last_edited_time: p.edited, properties };
+  return { id, created_time: p.created || p.edited, last_edited_time: p.edited, properties };
 }
 function match(p, f) {
   if (!f) return true;
@@ -61,9 +61,11 @@ async function handle(method, path, body) {
     const slice = all.slice(start, start + size);
     return { results: slice.map(pageOut), has_more: start + size < all.length, next_cursor: start + size < all.length ? String(start + size) : null };
   }
+  if ((m = path.match(/^\/blocks\/(\w+)\/children/))) return { results: (extraPages[m[1]] || {}).blocks || [] };
+  if ((m = path.match(/^\/pages\/(\w+)$/)) && extraPages[m[1]]) return { id: m[1], last_edited_time: extraPages[m[1]].edited };
   if (path === '/pages' && method === 'POST') {
     const id = nid(), d = body.parent.database_id;
-    pages[id] = { db: d, archived: false, edited: now(), values: {} };
+    pages[id] = { db: d, archived: false, edited: now(), created: now(), values: {} };
     write(id, body.properties);
     return pageOut(id);
   }
@@ -87,6 +89,18 @@ function write(id, props) {
   }
   p.edited = now();
 }
+
+// fake lesson + brief pages for the preview
+const rt = (t, href) => ({ plain_text: t, href: href || null });
+const extraPages = {
+  LESSON: { edited: new Date().toISOString(), blocks: [
+    { type: 'heading_2', heading_2: { rich_text: [rt('Test small budgets before you scale')] } },
+    { type: 'paragraph', paragraph: { rich_text: [rt('Run two ads with one change each, give them three days, keep the winner. '), rt('Source', 'https://example.com/lesson')] } },
+    { type: 'bulleted_list_item', bulleted_list_item: { rich_text: [rt('Change one thing at a time')] } } ] },
+  BRIEF: { edited: new Date(Date.now() - 864e5).toISOString(), blocks: [
+    { type: 'paragraph', paragraph: { rich_text: [rt('Three things worth knowing this morning.')] } },
+    { type: 'bulleted_list_item', bulleted_list_item: { rich_text: [rt('Example news line one')] } } ] },
+};
 
 // A fetch() that answers Notion URLs from memory.
 async function mockFetch(url, init = {}) {

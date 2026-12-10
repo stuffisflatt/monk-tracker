@@ -1,7 +1,8 @@
 'use strict';
-/* Monk Mode v3 – offline-first day planner + tracker.
-   Today = one timeline of blocks you can drag. Everything saves on the phone first;
-   when online it syncs with Notion and sends reminder times to the server (/api/sync). */
+/* Monk Mode v4 – offline-first task list + tracker.
+   Today = your top 3, the day's tasks, an inbox, and your daily routine. Unfinished tasks
+   move to today by themselves. Everything saves on the phone first; when online it syncs
+   with Notion and sends reminder times to the server (/api/sync). */
 
 // ================================================================ state
 const KEY = 'monk-v2';
@@ -29,12 +30,14 @@ function fresh() {
     settings: { ...DEFAULT_SETTINGS },
     trackers: BUILTIN.map((t) => ({ ...t })),
     days: {},      // date -> { v: {trackerId: value}, off, notes: [{t, text}], nid, at }
-    tasks: {},     // id -> { title, date, time, len, deep, remind, done, nid, at, del }   (one-off blocks)
+    tasks: {},     // id -> { title, date, time, len, deep, remind, done, top, created, doneAt, first, carried, nid, at, del }
+                   //   date null = inbox · first = the day it was first planned · carried = times it moved to a later day
     blocks: [],    // repeating blocks: { id, title, time, len, deep, remind, days: [0..6] }
     over: {},      // date -> { blockId: { time, len, skip } }   (today-only changes to repeating blocks)
     done: {},      // date -> { blockId: 1 }
     outbox: {},    // 'd:<date>' / 't:<id>' -> 1   (changes waiting for Notion)
     sync: { since: null, ok: null, err: null, remHash: null, subEnd: null },
+    extras: { at: 0, lesson: null, brief: null, setup: false }, // daily lesson + news brief, read from Notion
   };
 }
 
@@ -54,7 +57,14 @@ function upgrade(s) {
     s.blocks = s.blocks.concat(s.routine.map((r) => ({ id: r.id, title: r.title, time: null, len: 30, deep: false, remind: false, days: r.days || [] })));
     delete s.routine;
   }
-  for (const t of Object.values(s.tasks)) if (t.deep === undefined) { t.deep = t.min > 0; t.len = t.min || null; t.time = t.time || null; delete t.min; }
+  for (const t of Object.values(s.tasks)) {
+    if (t.deep === undefined) { t.deep = t.min > 0; t.len = t.min || null; t.time = t.time || null; delete t.min; }
+    if (t.created === undefined) { // v4 fields
+      t.created = t.at || Date.now(); t.first = t.date || null; t.carried = 0; t.top = false;
+      t.doneAt = t.done ? t.at || Date.now() : null;
+    }
+  }
+  s.extras = { ...f.extras, ...s.extras };
   return s;
 }
 // Moves data from the first version of the app.
@@ -148,8 +158,9 @@ function ripple(d, list, i) {
     if (toMin(list[j].time) < end) setItem(d, list[j], { time: clock(end) });
   }
 }
+const blocksOf = (d) => items(d).filter((x) => x.kind === 'b');
 function moveItem(d, from, to) {
-  const list = timed(items(d));
+  const list = timed(blocksOf(d));
   const [it] = list.splice(from, 1);
   list.splice(to, 0, it);
   const start = to > 0 ? toMin(list[to - 1].time) + L(list[to - 1]) : list[1] ? toMin(list[1].time) - L(it) : toMin(it.time);
@@ -158,7 +169,7 @@ function moveItem(d, from, to) {
   commit();
 }
 function extend(d, id, add) {
-  const list = timed(items(d)), i = list.findIndex((x) => x.id === id);
+  const list = timed(blocksOf(d)), i = list.findIndex((x) => x.id === id);
   if (i < 0) return;
   setItem(d, list[i], { len: L(list[i]) + add });
   ripple(d, list, i);
@@ -172,9 +183,53 @@ function deep(d) {
 function hasData(d) {
   const day = S.days[d];
   if (day && (day.off || day.notes?.length || Object.keys(day.v).some((k) => k !== 'screen'))) return true;
-  return deep(d).blocks > 0;
+  return deep(d).blocks > 0 || Object.values(S.tasks).some((t) => !t.del && t.done && t.date === d);
 }
 function deepChanged(date) { if (date && date <= today()) markDay(date); }
+
+// ---------- tasks ----------
+const dayTasks = (d) => Object.entries(S.tasks).filter(([, t]) => !t.del && t.date === d).map(([id, t]) => ({ id, ...t }));
+const inbox = () => Object.entries(S.tasks).filter(([, t]) => !t.del && !t.date && !t.done).map(([id, t]) => ({ id, ...t })).sort((a, b) => (a.created || 0) - (b.created || 0));
+const byOrder = (a, b) => (toMin(a.time) ?? 9999) - (toMin(b.time) ?? 9999) || (a.created || 0) - (b.created || 0);
+const topCount = (d) => dayTasks(d).filter((t) => t.top).length;
+function newTask(title, date) {
+  let deepT = false, top = false, m;
+  while ((m = title.match(/^(d|!)\s+/i))) { if (m[1] === '!') top = true; else deepT = true; title = title.slice(m[0].length); }
+  if (top && date && topCount(date) >= 3) { top = false; toast('Top 3 is full, added as a normal task'); }
+  const id = uid();
+  S.tasks[id] = { title, date, time: null, len: deepT ? 90 : null, deep: deepT, remind: false, done: false, top: !!(top && date),
+    created: Date.now(), doneAt: null, first: date, carried: 0, nid: null, at: 0 };
+  markTask(id); commit();
+  return id;
+}
+// move a task to another day (null = inbox); moving an open task later counts as "pushed"
+function moveTask(id, date) {
+  const t = S.tasks[id], old = t.date;
+  if (old === date) return;
+  if (!t.done && old && date && date > old) t.carried = (t.carried || 0) + 1;
+  t.date = date; t.first = t.first || date;
+  if (!date) t.top = false;
+  if (date !== old) { t.time = null; t.remind = false; }
+  if (date && t.top && topCount(date) >= 3) t.top = false;
+  markTask(id); deepChanged(old); deepChanged(date);
+}
+function setDone(id, done) {
+  const t = S.tasks[id];
+  t.done = done; t.doneAt = done ? Date.now() : null;
+  if (done && !t.date) { t.date = today(); t.first = t.first || t.date; } // done from the inbox counts for today
+  markTask(id); if (t.deep) deepChanged(t.date);
+}
+// Unfinished tasks from the last 30 days move to today by themselves.
+function rollOver() {
+  const now = today(), from = addDays(now, -30);
+  let n = 0;
+  for (const [id, t] of Object.entries(S.tasks)) {
+    if (t.del || t.done || !t.date || t.date >= now || t.date < from) continue;
+    moveTask(id, now); n++;
+  }
+  if (n) { commit(); toast(`${n} unfinished task${n > 1 ? 's' : ''} moved to today`); }
+  return n;
+}
 
 function num(t, v) {
   if (v === undefined || v === null) return null;
@@ -243,6 +298,24 @@ function other(t, days) {
   if (t.type === 'duration') return 'avg ' + dur(mean(v));
   return 'avg ' + r1(mean(v.map(Number)));
 }
+// Work: plain numbers about what got done and how fast.
+const median = (a) => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+const span = (ms) => (ms == null ? '–' : ms < 3600000 ? 'under 1h' : ms < 86400000 ? `${Math.round(ms / 3600000)}h` : `${r1(ms / 86400000)} days`);
+const doneOn = (d) => Object.values(S.tasks).filter((t) => !t.del && t.done && t.doneAt && dkey(new Date(t.doneAt)) === d).length;
+function workStats(days) {
+  const set = new Set(days), all = Object.values(S.tasks).filter((t) => !t.del);
+  const doneIn = all.filter((t) => t.done && t.doneAt && set.has(dkey(new Date(t.doneAt))));
+  const openIn = all.filter((t) => !t.done && t.first && set.has(t.first));
+  const work = days.filter((d) => !S.days[d]?.off && d <= today()).length || 1;
+  const topDone = doneIn.filter((t) => t.top).length;
+  return {
+    done: doneIn.length, perDay: doneIn.length / work, added: all.filter((t) => t.created && set.has(dkey(new Date(t.created)))).length,
+    onTime: doneIn.filter((t) => !t.carried).length, open: openIn.length,
+    pushed: [...doneIn, ...openIn].reduce((a, t) => a + (t.carried || 0), 0),
+    topDone, topAll: topDone + openIn.filter((t) => t.top).length,
+    speed: median(doneIn.filter((t) => t.created && t.doneAt >= t.created).map((t) => t.doneAt - t.created)),
+  };
+}
 const customs = () => S.trackers.filter((t) => !t.paused && !['bed', 'wake', 'screen', 'energy'].includes(t.id));
 
 function exportText(n) {
@@ -255,13 +328,18 @@ function exportText(n) {
   if (s.screen != null) out.push(`Screen time (both phones): avg ${dur(s.screen)}/day${p.screen != null ? ` (before: ${dur(p.screen)})` : ''}`);
   if (s.energy != null) out.push(`Energy: avg ${r1(s.energy)}/10${p.energy != null ? ` (before: ${r1(p.energy)})` : ''}`);
   out.push(`Deep work: ${s.blocks} blocks, ${dur(s.deep)}, avg ${dur(s.deepAvg)} per work day${s.over ? `, over ceiling ${s.over}×` : ''}`);
+  const w0 = workStats(days), w1 = workStats(range(addDays(end, -n), n));
+  out.push(`Tasks: ${w0.done} done (before: ${w1.done}), ${r1(w0.perDay)} per work day, ${w0.added} added, ${w0.onTime} done on the day planned, pushed to a later day ${w0.pushed}×, ${w0.open} still open`);
+  out.push(`Top 3: ${w0.topDone} of ${w0.topAll} done · typical time from adding to done: ${span(w0.speed)}`);
   for (const t of customs()) out.push(`${t.name}: ${other(t, days)}`);
   const w = warnings();
   out.push(`Warnings: ${w.length ? w.join(' | ') : 'none'}`, '', 'Day by day:');
   for (const d of days) {
     const parts = [short(d)];
     for (const t of S.trackers.filter((x) => !x.paused)) { const v = val(t, d); if (v !== undefined && v !== null) parts.push(`${t.name.toLowerCase()} ${show(t, v)}`); }
-    const its = items(d).filter((x) => x.done).map((x) => x.title + (x.deep ? ` (deep ${dur(L(x))})` : ''));
+    const its = items(d).filter((x) => x.done).map((x) => x.title + (x.deep ? ` (deep ${dur(L(x))})` : '') + (x.kind === 't' && S.tasks[x.id].top ? ' [top 3]' : ''));
+    const left = dayTasks(d).filter((t) => !t.done).map((t) => t.title);
+    if (left.length && d === today()) parts.push('still open: ' + left.join(', '));
     if (its.length) parts.push('done: ' + its.join(', '));
     if (S.days[d]?.off) parts.push('OFF DAY');
     if (!hasData(d)) parts.push('no check-in');
@@ -295,17 +373,69 @@ function toast(msg) {
 
 // ================================================================ Today
 function todayView() {
-  const d = viewD, now = today(), dw = deep(d);
+  const d = viewD, now = today(), dw = deep(d), ts = dayTasks(d), nd = ts.filter((t) => t.done).length;
   const label = d === now ? 'Today' : d === addDays(now, 1) ? 'Tomorrow' : d === addDays(now, -1) ? 'Yesterday' : '';
   let h = `<div class="datebar"><button data-a="prev" aria-label="Previous day">‹</button>
     <button class="date" data-a="now">${label ? `<b>${label}</b> · ` : ''}${esc(short(d))}</button>
     <button data-a="next" aria-label="Next day">›</button></div>
-    <div class="dmeta ${dw.planned > st.ceiling ? 'warn' : ''}">Deep work ${dur(dw.min)} done · ${dur(dw.planned)} planned · ceiling ${dur(st.ceiling)}</div>`;
-  if (d === now) h += warnings().map((w) => `<div class="banner">${esc(w)}</div>`).join('');
+    <div class="dmeta ${dw.planned > st.ceiling ? 'warn' : ''}">${ts.length ? `${nd} of ${ts.length} tasks done · ` : ''}deep work ${dur(dw.min)}${dw.planned ? ` of ${dur(dw.planned)}` : ''}</div>`;
+  if (d === now) h += warnings().map((w) => `<div class="banner">${esc(w)}</div>`).join('') + extrasView();
+  h += tasksView(d);
+  if (d === now) h += inboxView();
   h += anchors(d) + timeline(d) + card('morning', 'Morning', d) + card('evening', 'Evening', d);
   const day = S.days[d], planned = st.offDay !== '' && Number(st.offDay) === wday(d);
   h += `<button class="link" data-a="off">${day?.off ? 'Off day ✓ — undo' : planned ? 'Planned off day — mark it' : 'Mark as off day'}</button>`;
   return h;
+}
+
+function taskRow(t, extra = '') {
+  const meta = [t.time || '', t.deep ? `deep ${dur(t.len || 60)}` : '', t.carried ? `moved ${t.carried}×` : ''].filter(Boolean).join(' · ');
+  return `<div class="task ${t.done ? 'done' : ''}">
+    <button class="tick" data-a="tick" data-k="t" data-id="${t.id}" aria-label="${t.done ? 'Mark not done' : 'Mark done'}"><span class="box"></span></button>
+    <button class="tmain" data-a="tedit" data-id="${t.id}"><span class="btitle">${esc(t.title)}</span>${meta ? `<small>${esc(meta)}</small>` : ''}</button>
+    ${extra || `<button class="star ${t.top ? 'on' : ''}" data-a="star" data-id="${t.id}" aria-label="${t.top ? 'Remove from top 3' : 'Make it a top 3'}">${t.top ? '★' : '☆'}</button>`}
+  </div>`;
+}
+
+// Top 3 first, then the rest; finished tasks fold away at the bottom.
+function tasksView(d) {
+  const list = dayTasks(d).sort(byOrder), top = list.filter((t) => t.top), rest = list.filter((t) => !t.top);
+  const open = rest.filter((t) => !t.done), done = rest.filter((t) => t.done), showDone = opened['done' + d];
+  const topDone = top.filter((t) => t.done).length;
+  let h = `<div class="label">Top 3${top.length ? ` <span class="meta ${topDone === top.length ? 'good' : ''}">${topDone} of ${top.length}</span>` : ''}</div>
+    <div class="card">${top.map((t) => taskRow(t)).join('') || '<p class="empty pad">Tap ☆ on a task to make it one of the 3 that matter most.</p>'}</div>`;
+  h += `<div class="label">Tasks${list.length ? ` <span class="meta">${list.filter((t) => t.done).length} of ${list.length} done</span>` : ''}</div><div class="card">
+    ${open.map((t) => taskRow(t)).join('')}
+    <form class="add" data-f="task"><input name="title" placeholder="+ Add task   (“! ” top 3, “d ” deep work)" autocomplete="off" enterkeyhint="done"></form>
+    ${done.length ? `<button class="addrow" data-a="showdone">${showDone ? 'Hide' : 'Show'} ${done.length} done</button>${showDone ? done.map((t) => taskRow(t)).join('') : ''}` : ''}
+  </div>`;
+  return h;
+}
+
+function inboxView() {
+  const list = inbox(), on = opened.inbox;
+  let h = `<div class="label"><button class="lbtn" data-a="inbox">Inbox ${on ? '⌄' : '›'}</button><span class="meta">${list.length ? `${list.length} without a day` : 'empty'}</span></div>`;
+  if (!on) return h;
+  return h + `<div class="card">${list.map((t) => taskRow(t, `<button class="mini" data-a="totoday" data-id="${t.id}">Today</button>`)).join('')}
+    <form class="add" data-f="inbox"><input name="title" placeholder="+ Add to inbox (no day yet)" autocomplete="off" enterkeyhint="done"></form></div>`;
+}
+
+// Daily lesson + news brief, written to Notion each morning and shown here.
+function extrasView() {
+  const x = S.extras, out = [];
+  for (const [k, title] of [['lesson', 'Today’s lesson'], ['brief', 'Your brief']]) {
+    const it = x[k];
+    if (!it || !it.lines?.length) continue;
+    const fresh = it.edited && dkey(new Date(it.edited)) === today(), on = opened[k];
+    out.push(`<div class="label"><button class="lbtn" data-a="extra" data-k="${k}">${title} ${on ? '⌄' : '›'}</button><span class="meta">${fresh ? 'new today' : it.edited ? 'from ' + esc(short(dkey(new Date(it.edited)))) : ''}</span></div>
+      ${on ? `<div class="card read">${it.lines.map(line).join('')}</div>` : `<button class="card closed" data-a="extra" data-k="${k}">${esc(firstText(it.lines))}</button>`}`);
+  }
+  return out.join('');
+}
+const firstText = (lines) => { const l = lines.find((x) => x.k !== 'h') || lines[0]; return l.parts.map((p) => p.t).join('').slice(0, 140); };
+function line(l) {
+  const inner = l.parts.map((p) => (p.href && /^https:\/\//.test(p.href) ? `<a href="${esc(p.href)}" target="_blank" rel="noopener noreferrer">${esc(p.t)}</a>` : esc(p.t))).join('');
+  return l.k === 'h' ? `<h3>${inner}</h3>` : l.k === 'li' ? `<p class="li">${inner}</p>` : `<p>${inner}</p>`;
 }
 
 // Sleep and screen time: goal next to what really happened.
@@ -325,30 +455,30 @@ function anchors(d) {
   </div>`;
 }
 
+// Daily routine (repeating blocks) on a timeline you can drag, with today's notes.
 function timeline(d) {
-  const all = items(d), list = timed(all), any = all.filter((x) => !x.time);
+  const all = blocksOf(d), list = timed(all), any = all.filter((x) => !x.time);
   const notes = [...(S.days[d]?.notes || [])].map((n, i) => ({ ...n, i })).sort((a, b) => toMin(a.t) - toMin(b.t));
-  const bed = toMin(st.bed), nm = d === today() ? nowMin() : null;
+  if (!all.length && !notes.length) return '';
+  const bed = toMin(st.bed), nm = d === today() ? nowMin() : null, dn = all.filter((x) => x.done).length;
   const noteRow = (n) => `<div class="note"><span>${esc(n.t)}</span>${esc(n.text)}<button class="x" data-a="unnote" data-i="${n.i}" aria-label="Delete note">×</button></div>`;
-  let h = '<div class="label">Day</div><div class="card tl" id="tl">', ni = 0;
+  let h = `<div class="label">${all.length ? 'Routine' : 'Notes'}${all.length ? ` <span class="meta">${dn} of ${all.length}</span>` : ''}</div><div class="card tl" id="tl">`, ni = 0;
   list.forEach((it, i) => {
     while (ni < notes.length && toMin(notes[ni].t) < toMin(it.time)) h += noteRow(notes[ni++]);
     const s = toMin(it.time), e = s + L(it);
     const cur = nm != null && nm >= s && nm < e && !it.done;
     const late = bed != null && e > bed && bed > 720;
     h += `<div class="blk ${it.done ? 'done' : ''} ${it.deep ? 'deep' : ''} ${cur ? 'cur' : ''}" data-i="${i}">
-      <button class="box" data-a="tick" data-k="${it.kind}" data-id="${it.id}" aria-label="Done"></button>
-      <button class="bmain" data-a="bedit" data-k="${it.kind}" data-id="${it.id}"><span class="btime ${late ? 'bad' : ''}">${it.time}–${clock(e)}</span><span class="btitle">${esc(it.title)}</span>${it.deep ? '<span class="tag">deep</span>' : ''}</button>
+      <button class="tick" data-a="tick" data-k="b" data-id="${it.id}" aria-label="Done"><span class="box"></span></button>
+      <button class="bmain" data-a="bedit" data-k="b" data-id="${it.id}"><span class="btime ${late ? 'bad' : ''}">${it.time}–${clock(e)}</span><span class="btitle">${esc(it.title)}</span>${it.deep ? '<span class="tag">deep</span>' : ''}</button>
       ${cur ? `<button class="plus" data-a="plus" data-id="${it.id}">+15m</button>` : ''}
       <span class="grip" data-drag="${i}" aria-label="Drag to move">⠿</span></div>`;
   });
   while (ni < notes.length) h += noteRow(notes[ni++]);
-  h += `<form class="add" data-f="block"><input name="title" placeholder="+ Add block  (start with “d ” for deep work)" autocomplete="off" enterkeyhint="done"></form></div>`;
-  if (any.length) {
-    h += `<div class="label faint">Anytime</div><div class="card">${any.map((it) => `<div class="blk ${it.done ? 'done' : ''}">
-      <button class="box" data-a="tick" data-k="${it.kind}" data-id="${it.id}" aria-label="Done"></button>
-      <button class="bmain" data-a="bedit" data-k="${it.kind}" data-id="${it.id}"><span class="btitle">${esc(it.title)}</span>${it.deep ? '<span class="tag">deep</span>' : ''}</button></div>`).join('')}</div>`;
-  }
+  h += any.map((it) => `<div class="blk ${it.done ? 'done' : ''}">
+      <button class="tick" data-a="tick" data-k="b" data-id="${it.id}" aria-label="Done"><span class="box"></span></button>
+      <button class="bmain" data-a="bedit" data-k="b" data-id="${it.id}"><span class="btime">anytime</span><span class="btitle">${esc(it.title)}</span>${it.deep ? '<span class="tag">deep</span>' : ''}</button></div>`).join('');
+  h += '</div>';
   if (st.bed) h += `<p class="endday">Bed ${st.bed} · screens off ${clock(toMin(st.bed) - 60)}</p>`;
   return h;
 }
@@ -434,6 +564,18 @@ function weekView() {
     <button data-a="wnext" ${weekOff ? '' : 'disabled'} aria-label="Later week">›</button></div>`;
   if (!weekOff) h += warnings().map((w) => `<div class="banner">${esc(w)}</div>`).join('');
   const row = (k, v) => `<div class="row"><span>${k}</span><span class="ro">${v}</span></div>`;
+  const w = workStats(days), pw = workStats(range(addDays(end, -7), 7));
+  h += `<div class="label">Work</div><div class="card">
+    ${row('Tasks done', `${w.done}${vs(w.done, pw.done, String, false)}`)}
+    ${row('Per work day', r1(w.perDay) + vs(w.perDay * 10, pw.perDay * 10, (x) => r1(x / 10), false))}
+    ${row('Top 3 done', w.topAll ? `${w.topDone} of ${w.topAll}` : '–')}
+    ${row('Done on the day planned', w.done ? `${w.onTime} of ${w.done}` : '–')}
+    ${row('Pushed to a later day', `${w.pushed}×`)}
+    ${row('Adding → done', span(w.speed) + (w.speed != null && pw.speed != null && Math.round(w.speed / 36e5) !== Math.round(pw.speed / 36e5) ? ` <small class="${w.speed < pw.speed ? 'good' : 'bad'}">${w.speed < pw.speed ? 'faster' : 'slower'} than ${span(pw.speed)}</small>` : ''))}
+    ${row('Tasks added', String(w.added))}
+    ${row('Still open from this week', String(w.open))}
+    ${row('Deep work', `${dur(s.deep)} · ${s.blocks} blocks${s.over ? ` <small class="bad">${s.over}× over</small>` : ''}`)}
+  </div><div class="label">Habits</div>`;
   h += `<div class="card">
     ${row('Check-ins', `${s.logged} / 7`)}
     ${row('Off day', s.off.length ? s.off.map(short).join(', ') : '<span class="bad">none</span>')}
@@ -441,11 +583,11 @@ function weekView() {
     ${row('Sleep', s.sleep ? dur(s.sleep) + vs(s.sleep, p.sleep, dur, false) : '–')}
     ${row('Screen', s.screen != null ? dur(s.screen) + vs(s.screen, p.screen, dur, true) : '–')}
     ${row('Energy', s.energy != null ? r1(s.energy) + vs(s.energy * 10, p.energy != null ? p.energy * 10 : null, (x) => r1(x / 10), false) : '–')}
-    ${row('Deep work', `${dur(s.deep)} · ${s.blocks} blocks${s.over ? ` <small class="bad">${s.over}× over</small>` : ''}`)}
     ${customs().map((t) => row(esc(t.name), esc(other(t, days)))).join('')}
   </div>`;
   const d28 = range(end, 28), series = (t) => d28.map((d) => num(t, val(t, d))), tw = toMin(st.wake);
-  h += `<div class="label">Wake time <span class="meta">4 weeks</span></div>` + chart(series(tr('wake')), { fmt: clock, band: tw != null ? [tw - st.driftMin, tw + st.driftMin] : null });
+  h += `<div class="label">Tasks done <span class="meta">4 weeks</span></div>` + chart(d28.map((d) => (d > today() ? null : doneOn(d))), { fmt: String, bars: true, zero: true });
+  h += `<div class="label">Wake time</div>` + chart(series(tr('wake')), { fmt: clock, band: tw != null ? [tw - st.driftMin, tw + st.driftMin] : null });
   h += `<div class="label">Screen time</div>` + chart(series(tr('screen')), { fmt: dur, zero: true, line: st.screenGoal });
   h += `<div class="label">Energy</div>` + chart(series(tr('energy')), { fmt: String, lo: 1, hi: 10 });
   h += `<div class="label">Deep work</div>` + chart(d28.map((d) => (S.days[d]?.off ? null : deep(d).min)), { fmt: dur, bars: true, line: st.ceiling, zero: true });
@@ -491,9 +633,9 @@ function setupView() {
     <label class="row"><span>Off day</span><select class="in" data-s="offDay"><option value="">None</option>${WEEK.map(([n, l]) => `<option value="${n}" ${String(st.offDay) === String(n) ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
     ${set('Deep work ceiling', 'ceiling')}</div>`;
 
-  h += `<div class="label">Daily blocks <span class="meta">repeat on the days you pick</span></div><div class="card">${S.blocks.map((b) => `<div class="row list">
+  h += `<div class="label">Daily routine <span class="meta">repeats on the days you pick</span></div><div class="card">${S.blocks.map((b) => `<div class="row list">
       <button class="tt" data-a="rblock" data-id="${b.id}">${esc(b.title)}<small>${b.time ? `${b.time} · ${dur(L(b))}` : 'anytime'}${b.deep ? ' · deep' : ''} · ${b.days.length === 7 ? 'every day' : WEEK.filter(([n]) => b.days.includes(n)).map(([, l]) => l).join(' ') || 'no days'}${b.remind ? ' · 🔔' : ''}</small></button></div>`).join('')}
-    <button class="addrow" data-a="rblock">+ Add daily block</button></div>`;
+    <button class="addrow" data-a="rblock">+ Add to routine</button></div>`;
 
   h += `<div class="label">Trackers</div><div class="card">${S.trackers.map((t, i) => `<div class="row list ${t.paused ? 'paused' : ''}">
       <button class="tt" data-a="tracker" data-id="${t.id}">${esc(t.name)}<small>${TYPES[t.type]} · ${ANCHORS.includes(t.id) ? 'top of Today' : t.when}${t.paused ? ' · paused' : ''}</small></button>
@@ -510,6 +652,8 @@ function setupView() {
   h += `<div class="label">Notion</div><div class="card">
     <label class="row"><span>Passcode</span><input class="in" type="password" data-s="passcode" value="${esc(st.passcode)}" autocomplete="off"></label>
     <div class="row"><span class="${S.sync.err ? 'bad' : 'faint'}">${esc(syncText())}</span><button class="mini" data-a="sync">Sync now</button></div></div>`;
+
+  h += `<div class="label">Daily lesson and brief</div><div class="card"><div class="row"><span class="faint">${S.extras.setup ? 'Connected. They show at the top of Today.' : 'Not set up yet.'}</span><button class="mini" data-a="xload">Check now</button></div></div>`;
 
   h += `<div class="label">Backup</div><p class="empty">Notion keeps your days and tasks. This file also keeps trackers, blocks and settings.</p>
     <div class="btns"><button class="btn" data-a="backup">Save backup</button><button class="btn" data-a="restore">Load backup</button></div>`;
@@ -540,32 +684,48 @@ const segPick = (form, name) => { const b = form.querySelector(`[data-name="${na
 const lenSeg = (len) => `<div class="field">Length<div class="seg" data-name="len">${LENS.map((m) => `<button type="button" data-a="opt" data-v="${m}" class="${(len || 60) === m ? 'on' : ''}">${dur(m)}</button>`).join('')}</div></div>`;
 const timeField = (t) => `<label class="field">Start<input class="in" type="time" name="time" value="${esc(t || '')}"><small>Leave empty for “anytime”</small></label>`;
 
-// one block on a given day (a one-off task, or a repeating block's version for that day)
+// a repeating block's version for one day
 function editBlock(kind, id) {
-  const it = items(viewD).find((x) => x.kind === kind && x.id === id);
+  const it = blocksOf(viewD).find((x) => x.id === id);
   if (!it) return;
-  const isTask = kind === 't';
-  openSheet(`<input class="big" name="title" value="${esc(it.title)}" maxlength="300" ${isTask ? '' : 'readonly'}>
-    ${isTask ? '' : '<p class="empty">Daily block — changes here are for this day only. Edit it in Setup to change every day.</p>'}
-    ${timeField(it.time)}${lenSeg(it.len)}
-    ${isTask ? `<label class="check"><input type="checkbox" name="deep" ${it.deep ? 'checked' : ''}> Deep work</label>` : ''}
-    ${isTask ? `<label class="check"><input type="checkbox" name="remind" ${it.remind ? 'checked' : ''}> Remind me at the start 🔔</label>` : ''}
-    ${isTask ? `<label class="check"><input type="checkbox" name="move"> Move to ${viewD === today() ? 'tomorrow' : 'today'}</label>` : ''}`,
+  openSheet(`<input class="big" name="title" value="${esc(it.title)}" readonly>
+    <p class="empty">Daily routine — changes here are for this day only. Edit it in Setup to change every day.</p>
+    ${timeField(it.time)}${lenSeg(it.len)}`,
   (f, form) => {
     const len = Number(segPick(form, 'len') || 60), time = f.time.value || null;
-    if (isTask) {
-      const t = S.tasks[id], title = f.title.value.trim();
-      if (!title) return 'Give it a name';
-      const oldDate = t.date;
-      Object.assign(t, { title, time, len, deep: f.deep.checked, remind: f.remind.checked });
-      if (f.move.checked) t.date = viewD === today() ? addDays(today(), 1) : today();
-      markTask(id); deepChanged(oldDate); deepChanged(t.date);
-    } else setItem(viewD, it, { time, len });
-    if (time) { const list = timed(items(viewD)); ripple(viewD, list, list.findIndex((x) => x.id === id)); }
+    setItem(viewD, it, { time, len });
+    if (time) { const list = timed(blocksOf(viewD)); ripple(viewD, list, list.findIndex((x) => x.id === id)); }
     commit();
-  }, isTask
-    ? () => { const t = S.tasks[id]; if (t.nid) { t.del = true; markTask(id); } else { delete S.tasks[id]; delete S.outbox['t:' + id]; } deepChanged(viewD); commit(); }
-    : () => { setItem(viewD, it, { skip: true }); commit(); }, isTask ? 'Delete' : 'Skip today');
+  }, () => { setItem(viewD, it, { skip: true }); commit(); }, 'Skip today');
+}
+
+// one task
+function editTask(id) {
+  const t = S.tasks[id];
+  if (!t) return;
+  const when = t.date === today() ? 'today' : t.date === addDays(today(), 1) ? 'tomorrow' : !t.date ? 'inbox' : 'keep';
+  const opts = [['today', 'Today'], ['tomorrow', 'Tomorrow'], ['inbox', 'Inbox']];
+  if (when === 'keep') opts.unshift(['keep', short(t.date)]);
+  openSheet(`<input class="big" name="title" value="${esc(t.title)}" maxlength="300">
+    <div class="field">Day<div class="seg" data-name="when">${opts.map(([v, l]) => `<button type="button" data-a="opt" data-v="${v}" class="${when === v ? 'on' : ''}">${esc(l)}</button>`).join('')}</div></div>
+    <label class="check"><input type="checkbox" name="top" ${t.top ? 'checked' : ''}> One of the top 3</label>
+    <label class="check"><input type="checkbox" name="deep" ${t.deep ? 'checked' : ''}> Deep work</label>
+    ${lenSeg(t.len)}
+    ${timeField(t.time)}
+    <label class="check"><input type="checkbox" name="remind" ${t.remind ? 'checked' : ''}> Remind me at the start time 🔔</label>
+    ${t.created ? `<p class="empty">Added ${esc(short(dkey(new Date(t.created))))}${t.carried ? ` · moved ${t.carried}×` : ''}${t.doneAt ? ` · done ${esc(short(dkey(new Date(t.doneAt))))}` : ''}</p>` : ''}`,
+  (f, form) => {
+    const title = f.title.value.trim();
+    if (!title) return 'Give it a name';
+    const pick = segPick(form, 'when'), oldDate = t.date;
+    const date = pick === 'today' ? today() : pick === 'tomorrow' ? addDays(today(), 1) : pick === 'inbox' ? null : t.date;
+    moveTask(id, date);
+    Object.assign(t, { title, time: f.time.value || null, len: Number(segPick(form, 'len') || 60), deep: f.deep.checked, remind: f.remind.checked && !!f.time.value });
+    if (f.top.checked && !t.top) { if (!t.date) toast('Inbox tasks can’t be top 3'); else if (topCount(t.date) >= 3) toast('Top 3 is full'); else t.top = true; }
+    if (!f.top.checked) t.top = false;
+    markTask(id); deepChanged(oldDate); deepChanged(t.date);
+    commit();
+  }, () => { if (t.nid) { t.del = true; markTask(id); } else { delete S.tasks[id]; delete S.outbox['t:' + id]; } deepChanged(t.date); commit(); });
 }
 
 // a repeating block's template (Setup)
@@ -701,13 +861,23 @@ view.addEventListener('click', (e) => {
     case 'pick': { const t = tr(b.dataset.t), v = JSON.parse(b.dataset.v); setVal(t, viewD, val(t, vday(t, viewD)) === v ? undefined : v); break; }
     case 'off': { const d = getDay(viewD); d.off = !d.off; markDay(viewD); commit(); break; }
     case 'tick': {
-      if (b.dataset.k === 't') { const t = S.tasks[id]; t.done = !t.done; markTask(id); if (t.deep) deepChanged(t.date); }
+      if (b.dataset.k === 't') setDone(id, !S.tasks[id].done);
       else { const m = (S.done[viewD] ||= {}); if (m[id]) delete m[id]; else m[id] = 1; if (S.blocks.find((x) => x.id === id)?.deep) deepChanged(viewD); }
       commit(); break;
     }
     case 'plus': extend(viewD, id, 15); break;
     case 'unnote': { const n = S.days[viewD]?.notes; if (n) { n.splice(Number(b.dataset.i), 1); markDay(viewD); commit(); } break; }
     case 'bedit': return editBlock(b.dataset.k, id);
+    case 'tedit': return editTask(id);
+    case 'star': {
+      const t = S.tasks[id];
+      if (!t.top && topCount(t.date) >= 3) { toast('Top 3 is full. Unstar one first.'); return; }
+      t.top = !t.top; markTask(id); commit(); break;
+    }
+    case 'totoday': moveTask(id, today()); commit(); toast('Moved to today'); break;
+    case 'showdone': opened['done' + viewD] = !opened['done' + viewD]; break;
+    case 'inbox': opened.inbox = !opened.inbox; break;
+    case 'extra': opened[b.dataset.k] = !opened[b.dataset.k]; break;
     case 'rblock': return editRepeat(id);
     case 'wheel': return trackerWheel(tr(b.dataset.t));
     case 'swheel': return settingWheel(b.dataset.s);
@@ -717,6 +887,7 @@ view.addEventListener('click', (e) => {
     case 'wnext': weekOff = Math.max(0, weekOff - 1); break;
     case 'copy': copy(exportText(Number(b.dataset.n))); return;
     case 'sync': S.sync.err = null; syncNow(); break;
+    case 'xload': loadExtras(true).then(() => toast(S.extras.setup ? 'Lesson and brief checked' : 'Not set up yet')); return;
     case 'pon': pushOn(); return;
     case 'poff': pushOff(); return;
     case 'ptest': pushTest(); return;
@@ -727,21 +898,16 @@ view.addEventListener('click', (e) => {
   render();
 });
 
-// add a block: starts where the last block ends (or now / after wake), 60 min
+// add a task (to the day you're looking at, or to the inbox)
 view.addEventListener('submit', (e) => {
   e.preventDefault();
-  if (e.target.dataset.f !== 'block') return;
-  let title = e.target.elements.title.value.trim();
+  const f = e.target.dataset.f;
+  if (f !== 'task' && f !== 'inbox') return;
+  const title = e.target.elements.title.value.trim();
   if (!title) return;
-  const isDeep = /^d\s+/i.test(title);
-  if (isDeep) title = title.replace(/^d\s+/i, '');
-  const list = timed(items(viewD)), last = list[list.length - 1];
-  let start = last ? toMin(last.time) + L(last) : toMin(st.wake) != null ? toMin(st.wake) + 60 : 540;
-  if (viewD === today()) start = Math.max(start, Math.ceil(nowMin() / 15) * 15);
-  const id = uid();
-  S.tasks[id] = { title, date: viewD, time: clock(start), len: isDeep ? 90 : 60, deep: isDeep, remind: isDeep, done: false, nid: null, at: 0 };
-  markTask(id); commit(); render();
-  $('[data-f=block] input')?.focus();
+  newTask(title, f === 'inbox' ? null : viewD);
+  render();
+  $(`[data-f=${f}] input`)?.focus();
 });
 
 // notes bar (fixed at the bottom of Today)
@@ -794,8 +960,8 @@ $('#file').addEventListener('change', async (e) => {
 window.addEventListener('pagehide', save);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  if (seenDay !== today()) { seenDay = today(); viewD = seenDay; weekOff = 0; }
-  refresh(); syncNow(); checkPush();
+  if (seenDay !== today()) { seenDay = today(); viewD = seenDay; weekOff = 0; rollOver(); }
+  refresh(); syncNow(); checkPush(); loadExtras();
 });
 window.addEventListener('online', () => syncNow());
 window.addEventListener('offline', status);
@@ -885,7 +1051,7 @@ async function syncNow() {
       const dk = keys.filter((k) => k[0] === 'd').slice(0, 8), tk = keys.filter((k) => k[0] === 't').slice(0, 12);
       const sent = {};
       const days = dk.map((k) => { const date = k.slice(2), d = getDay(date), dw = deep(date); sent[k] = d.at; return { date, nid: d.nid, v: d.v, off: d.off, notes: notesText(date), deepMin: dw.min, deepBlocks: dw.blocks }; });
-      const tasks = tk.filter((k) => S.tasks[k.slice(2)]).map((k) => { const id = k.slice(2), t = S.tasks[id]; sent[k] = t.at; return { id, nid: t.nid, title: t.title, date: t.date, time: t.time, len: t.len, deep: t.deep, done: t.done, del: t.del }; });
+      const tasks = tk.filter((k) => S.tasks[k.slice(2)]).map((k) => { const id = k.slice(2), t = S.tasks[id]; sent[k] = t.at; return { id, nid: t.nid, title: t.title, date: t.date, time: t.time, len: t.len, deep: t.deep, done: t.done, del: t.del, top: !!t.top, doneAt: t.doneAt || null, first: t.first || null, carried: t.carried || 0 }; });
       tk.forEach((k) => { if (!S.tasks[k.slice(2)]) delete S.outbox[k]; });
 
       const r = await api('/api/sync', { since, today: today(), logCursor, taskCursor, days, tasks, reminders: round === 0 ? rem : null,
@@ -911,7 +1077,9 @@ async function syncNow() {
       for (const x of r.tasks) {
         const id = (x.appId && S.tasks[x.appId] && x.appId) || Object.keys(S.tasks).find((k) => S.tasks[k].nid === x.nid) || x.appId || 'n' + x.nid.replace(/-/g, '');
         if (S.outbox['t:' + id]) { S.tasks[id].nid ||= x.nid; continue; }
-        S.tasks[id] = { ...S.tasks[id], title: x.title, date: x.date, time: x.time, len: x.len, deep: x.deep, done: x.done, nid: x.nid, at: x.at };
+        const old = S.tasks[id] || {};
+        S.tasks[id] = { ...old, title: x.title, date: x.date, time: x.time, len: x.len, deep: x.deep, done: x.done, top: x.top, carried: x.carried || 0,
+          first: x.first || old.first || x.date, created: old.created || x.created || x.at, doneAt: x.done ? x.doneAt || old.doneAt || x.at : null, nid: x.nid, at: x.at };
       }
       if (r.live) {
         const alive = new Set(r.live.ids);
@@ -927,13 +1095,26 @@ async function syncNow() {
   } catch (e) {
     S.sync.err = e.name === 'AbortError' ? 'Connection too slow' : e.name === 'TypeError' ? 'Could not reach the server' : e.message;
   } finally {
-    syncing = false; save(); refresh();
+    syncing = false; save(); rollOver(); refresh();
   }
   if (again) { again = false; setTimeout(syncNow, 500); }
 }
 
+// ---------- daily lesson + news brief (read from Notion, at most every 30 min) ----------
+async function loadExtras(force) {
+  if (!st.passcode || !navigator.onLine) return;
+  if (!force && Date.now() - (S.extras.at || 0) < 30 * 60000) return;
+  try {
+    const r = await api('/api/extras', {});
+    S.extras = { at: Date.now(), lesson: r.lesson || null, brief: r.brief || null, setup: !!r.setup };
+    save(); refresh();
+  } catch (e) { /* try again next open */ }
+}
+
 // ================================================================ start
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+rollOver();
 render();
 syncNow();
 checkPush();
+loadExtras();

@@ -219,3 +219,26 @@ button.row:active { background: var(--hover); }
   background: #333; color: var(--text); padding: 8px 14px; border-radius: 8px; font-size: 14px; white-space: nowrap;
 }
 #toast.on { opacity: 1; transform: translate(-50%, 0); }
+
+/* tasks (v4): big tap target for done, star for top 3 */
+.task { display: flex; align-items: center; min-height: 52px; border-bottom: 1px solid var(--line); }
+.tick { flex: none; width: 44px; height: 48px; margin-left: -12px; display: grid; place-items: center; }
+.tick .box { margin-top: 0; }
+.tmain { flex: 1; min-width: 0; padding: 10px 0; }
+.tmain small { display: block; margin-top: 1px; }
+.task.done .btitle { color: var(--faint); text-decoration: line-through; }
+.star { flex: none; width: 44px; height: 48px; margin-right: -8px; display: grid; place-items: center; font-size: 18px; color: var(--faint); }
+.star.on { color: var(--warn); }
+.task .mini { margin-left: 8px; padding: 8px 4px; }
+.card > .task + .add, .card > .add:first-child { border-top: 0; }
+.empty.pad { margin: 0; padding: 14px 0; }
+.lbtn { font: inherit; color: var(--dim); font-weight: 600; padding: 4px 0; }
+.blk .tick { margin-left: -12px; }
+.blk.deep .tick { margin-left: -10px; }
+/* lesson + brief */
+.card.read { padding: 6px 14px 10px; font-size: 15px; line-height: 1.55; }
+.card.read h3 { margin: 10px 0 4px; font-size: 16px; font-weight: 600; color: var(--text); }
+.card.read p { margin: 6px 0; }
+.card.read p.li { padding-left: 14px; position: relative; }
+.card.read p.li::before { content: "•"; position: absolute; left: 2px; color: var(--faint); }
+.card.read a { color: var(--accent); }

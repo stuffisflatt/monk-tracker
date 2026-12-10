@@ -22,20 +22,26 @@ const TASK_FIXED = {
   'Minutes': { number: {} },
   'App ID': { rich_text: {} },
   'Time': { rich_text: {} },
+  'Top 3': { checkbox: {} },
+  'Done at': { date: {} },
+  'First planned': { date: {} },
+  'Moved': { number: {} },
 };
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (url.pathname !== '/api/sync' && url.pathname !== '/api/push') return env.ASSETS.fetch(req);
+    if (!['/api/sync', '/api/push', '/api/extras'].includes(url.pathname)) return env.ASSETS.fetch(req);
     if (req.method !== 'POST') return json({ error: 'Use POST' }, 405);
     if (!env.APP_PASSCODE || req.headers.get('x-passcode') !== env.APP_PASSCODE) return json({ error: 'Wrong passcode' }, 401);
     try {
       const body = await req.json();
       if (url.pathname === '/api/push') return json(await pushSettings(env, body));
+      if (url.pathname === '/api/extras') return json(await extras(client(env.NOTION_TOKEN), env));
       if (body.reminders) await saveReminders(env, body.reminders);
       return json(await sync(client(env.NOTION_TOKEN), env, body));
     } catch (e) {
+      schemas = null; // re-read the Notion columns next time
       return json({ error: e.message || String(e) }, 502);
     }
   },
@@ -205,14 +211,49 @@ function fromProp(t, p) {
 }
 const dateOf = (p) => (p && p.date && p.date.start ? p.date.start.slice(0, 10) : null);
 
+// The column lists rarely change, so keep them for 10 minutes instead of
+// asking Notion twice on every sync (makes each sync faster).
+let schemas = null;
+async function getSchemas(n, env, trackers) {
+  const key = JSON.stringify(trackers.map((t) => [t.id, t.name, t.type, t.options, t.pid]));
+  if (schemas && schemas.key === key && Date.now() - schemas.at < 10 * 60000) return schemas;
+  const [log, tsk] = await Promise.all([logSchema(n, env, trackers), taskSchema(n, env)]);
+  schemas = { key, at: Date.now(), log, tsk };
+  return schemas;
+}
+
+// ---------- daily lesson + news brief ----------
+// Each lives on one Notion page that a daily Claude run rewrites. Page IDs go in
+// wrangler.toml as LESSON_PAGE_ID and BRIEF_PAGE_ID; empty means "not set up yet".
+async function extras(n, env) {
+  const out = { setup: !!(env.LESSON_PAGE_ID || env.BRIEF_PAGE_ID), lesson: null, brief: null };
+  const read = async (id) => {
+    const [page, kids] = await Promise.all([n('GET', `/pages/${id}`), n('GET', `/blocks/${id}/children?page_size=100`)]);
+    const lines = [];
+    for (const b of kids.results || []) {
+      const v = b[b.type];
+      if (!v || !Array.isArray(v.rich_text)) continue;
+      const parts = v.rich_text.map((r) => ({ t: r.plain_text || '', href: r.href || null })).filter((p) => p.t);
+      if (!parts.length) continue;
+      const k = /^heading_/.test(b.type) ? 'h' : /list_item|to_do/.test(b.type) ? 'li' : 'p';
+      lines.push({ k, parts });
+    }
+    return { edited: Date.parse(page.last_edited_time), lines };
+  };
+  const jobs = [];
+  if (env.LESSON_PAGE_ID) jobs.push(read(env.LESSON_PAGE_ID).then((x) => (out.lesson = x)));
+  if (env.BRIEF_PAGE_ID) jobs.push(read(env.BRIEF_PAGE_ID).then((x) => (out.brief = x)));
+  await Promise.all(jobs);
+  return out;
+}
+
 // ---------- one sync round ----------
 async function sync(n, env, b) {
   const { since = null, today, trackers = [], days = [], tasks = [], logCursor = null, taskCursor = null } = b;
   if (days.length > MAX_DAYS || tasks.length > MAX_TASKS) throw new Error('Too many changes in one round');
   const out = { now: new Date().toISOString(), pids: {}, ack: { days: {}, tasks: {} }, failed: {}, days: [], tasks: [], live: null, logCursor: null, taskCursor: null };
 
-  const log = await logSchema(n, env, trackers);
-  const tsk = await taskSchema(n, env);
+  const { log, tsk } = await getSchemas(n, env, trackers);
   out.pids = log.pids;
 
   // push days (one row per date)
@@ -260,6 +301,10 @@ async function sync(n, env, b) {
         'Minutes': { number: t.len || null },
         'Time': { rich_text: chunks(t.time) },
         'App ID': { rich_text: [{ text: { content: t.id } }] },
+        'Top 3': { checkbox: !!t.top },
+        'Done at': { date: t.doneAt ? { start: new Date(t.doneAt).toISOString() } : null },
+        'First planned': { date: t.first ? { start: t.first } : null },
+        'Moved': { number: t.carried || 0 },
       };
       if (id) {
         try { await n('PATCH', `/pages/${id}`, { properties }); out.ack.tasks[t.id] = id; }
@@ -322,6 +367,11 @@ function readTask(p, title) {
     time: x.Time ? plain(x.Time.rich_text) || null : null,
     len: (x.Minutes && x.Minutes.number) || null,
     deep: !!(x['Deep work'] && x['Deep work'].checkbox),
+    top: !!(x['Top 3'] && x['Top 3'].checkbox),
+    doneAt: x['Done at'] && x['Done at'].date ? Date.parse(x['Done at'].date.start) || null : null,
+    first: dateOf(x['First planned']),
+    carried: (x.Moved && x.Moved.number) || 0,
+    created: Date.parse(p.created_time) || null,
     at: Date.parse(p.last_edited_time),
   };
 }

@@ -1,5 +1,5 @@
-// Offline support. Network first (so new versions arrive on the next open),
-// falling back to the saved copy when offline or the network is slow.
+// Offline support and fast opening: the app opens from the saved copy at once,
+// and a fresh copy is fetched in the background for the next time you open it.
 const CACHE = 'monk';
 
 self.addEventListener('install', () => self.skipWaiting());
@@ -15,17 +15,13 @@ self.addEventListener('fetch', (e) => {
   const key = req.mode === 'navigate' ? new URL('./', location).href : url.origin + url.pathname;
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
+    const saved = await cache.match(key);
     const net = fetch(req, { cache: 'no-cache' }).then((res) => {
       if (res.ok && !res.redirected) cache.put(key, res.clone());
       return res;
     });
-    e.waitUntil(net.catch(() => {}));
-    const slow = new Promise((r) => setTimeout(r, 3000));
-    try {
-      const res = await Promise.race([net, slow]);
-      if (res) return res;
-    } catch (err) { /* offline */ }
-    return (await cache.match(key)) || net;
+    if (saved) { e.waitUntil(net.catch(() => {})); return saved; } // instant
+    return net; // first open: nothing saved yet
   })());
 });
 

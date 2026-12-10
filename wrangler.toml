@@ -11,6 +11,9 @@ binding = "ASSETS"
 # Filled in after the Notion databases are created (these are not secret).
 LOG_DB_ID = "426ee9fff598813f9bf7cecccf777820"   # Notion: Monk Mode / Monk Log
 TASKS_DB_ID = "426ee9fff598815c8ed4c1a181c99282" # Notion: Monk Mode / Monk Tasks
+# Daily lesson and news brief: the Notion page each one is written to. Empty = not set up yet.
+LESSON_PAGE_ID = ""
+BRIEF_PAGE_ID = ""
 VAPID_PUBLIC = "BJEAKn04cJfqvxilSKgyx6ADOrDaHr5RcVyeim0Tz9MWM2f-PY3WksDnpfdLnlg4gyEHMmpqMemlbiF_P0w55eg"
 
 # Reminders: stored in free KV storage, checked every 5 minutes.
