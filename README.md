@@ -53,10 +53,14 @@ At the end it prints your address, like `https://monk-tracker.<your-name>.worker
 5. In **Setup**, set your wake target, bedtime target and planned off day.
 
 ## Everyday use
-- **Morning:** open the Morning card and fill in bedtime, wake time and yesterday's screen time. For screen time, type digits: 312 means 3h 12m. A filled card shrinks to one line, and you can tap it to change something.
-- **During the day:** tick tasks. Tap a task to set its deep work length (30–120 min), move it to tomorrow, or delete it.
+- **Tasks:** type in **+ Add task**. Start with `! ` to make it one of the **Top 3**, or `d ` for deep work (both work: `d ! Homepage`). Tap the box to mark it done. Tap ☆ to move a task into the top 3. Tap the task itself to change its day (today, tomorrow, inbox), give it a start time or a reminder, or delete it.
+- **Unfinished tasks move to today by themselves**, with a small "moved 2×" note, so nothing gets lost.
+- **Inbox:** ideas with no day yet. Open **Inbox** on Today, add them there, and tap **Today** when you're ready.
+- **Routine:** your repeating daily blocks (set in Setup → Daily routine) sit on their own timeline you can drag.
+- **Morning:** fill in bedtime, wake time and yesterday's screen time. For screen time, 312 means 3h 12m.
 - **At your hard stop, before screens off:** in the Evening card, enter movement, energy (1–10) and your sharpest block. Then tap › to go to tomorrow and add tomorrow's top 3.
-- **Weekly review (5 min):** open the **Week** tab, read it, tap **Copy 7 days** and paste into Claude.
+- **Stats tab:** plain numbers on your work (tasks done, per work day, top 3 done, done on the day planned, pushed to a later day, how long tasks take from adding to done) and your habits. **Copy 7 days** gives Claude the same numbers.
+- **Daily lesson and brief:** once set up, they show at the top of Today. They're read from two Notion pages (`LESSON_PAGE_ID` and `BRIEF_PAGE_ID` in `wrangler.toml`).
 
 ## If something goes wrong
 - Your data is always safe on the phone. Sync problems just mean "waiting".
@@ -64,7 +68,9 @@ At the end it prints your address, like `https://monk-tracker.<your-name>.worker
 - New phone? Install the app and enter the passcode. Your days and tasks come back from Notion by themselves. Custom trackers, routine and settings come back from **Setup → Load backup**, so tap **Save backup** now and then.
 
 ## Changing the app later
-Edit the files, then run `npm run deploy`. Phones pick up the new version the next time the app opens while online. Nothing needs bumping.
+Edit the files, then run `npm run deploy`. The app now opens instantly from the copy saved on the phone and fetches the new version in the background, so a new version shows the **second** time you open it after deploying. Nothing needs bumping.
+
+The first sync after this version adds four columns to the **Monk Tasks** list in Notion (Top 3, Done at, First planned, Moved). Nothing else in Notion changes.
 
 ## Files
 - `public/` is the app itself (`app.js` holds the logic, `styles.css` the look).
