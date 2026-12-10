@@ -1,0 +1,26 @@
+# Cloudflare Worker settings (free plan).
+name = "monk-tracker"
+main = "worker/index.js"
+compatibility_date = "2025-06-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[vars]
+# Filled in after the Notion databases are created (these are not secret).
+LOG_DB_ID = "426ee9fff598813f9bf7cecccf777820"   # Notion: Monk Mode / Monk Log
+TASKS_DB_ID = "426ee9fff598815c8ed4c1a181c99282" # Notion: Monk Mode / Monk Tasks
+VAPID_PUBLIC = "BJEAKn04cJfqvxilSKgyx6ADOrDaHr5RcVyeim0Tz9MWM2f-PY3WksDnpfdLnlg4gyEHMmpqMemlbiF_P0w55eg"
+
+# Reminders: stored in free KV storage, checked every 5 minutes.
+[[kv_namespaces]]
+binding = "REM"
+id = "372e201b4a6d4cb0b240370156057b8c"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Secrets are NOT stored here. Set them once in a terminal:
+#   npx wrangler secret put NOTION_TOKEN
+#   npx wrangler secret put APP_PASSCODE

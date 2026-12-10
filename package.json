@@ -1,0 +1,13 @@
+{
+  "name": "monk-tracker",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "icons": "node scripts/make-icons.js",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

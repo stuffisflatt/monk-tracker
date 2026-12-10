@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Monk">
+<meta name="theme-color" content="#191919">
+<title>Monk</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<button id="status" type="button"></button>
+<main id="view"></main>
+<form id="notebar" autocomplete="off"><input name="note" placeholder="Note…" enterkeyhint="send" maxlength="500"></form>
+<nav class="tabs">
+  <button type="button" data-tab="today">Today</button>
+  <button type="button" data-tab="week">Week</button>
+  <button type="button" data-tab="setup">Setup</button>
+</nav>
+<div id="sheet" hidden></div>
+<div id="toast" role="status"></div>
+<input type="file" id="file" accept="application/json,.json" hidden>
+<script src="app.js"></script>
+</body>
+</html>
